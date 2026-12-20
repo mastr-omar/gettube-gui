@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-gettube-gui.py (v2.5.4) - Standalone PyQt6 desktop downloader for YouTube,
+gettube-gui.py (v2.5.5) - Standalone PyQt6 desktop downloader for YouTube,
 YouTube Music, and hierarchical Channel Backups powered by yt-dlp + optional aria2c.
 Features expandable QTreeWidget playlists for both Channel and Playlist modes,
 lazy/progressive video loading, clickable '✓ Title / Playlist' header for Select All/None,
 tri-state per-video checkboxes, live total selected size, Preview button,
 auto-https URL normalization, collapsible Download Settings (▲/▼),
 live progress/speed updates, Unicode/Arabic-safe MP3 handling, post-verification
-archive saving, Pause/Resume, collapsible Events drawer, and --install checks.
+archive saving, Force (Retry) with Parallel support, Pause/Resume, collapsible
+Events drawer, and --install checks.
 """
 
-__version__ = "2.5.4"
+__version__ = "2.5.5"
 
 import os
 import re
@@ -634,6 +635,10 @@ class GetTubeWindow(QMainWindow):
         self.archive_chk.setChecked(True)
         self.subfolder_chk = QCheckBox("Create Subfolders")
         self.subfolder_chk.setChecked(True)
+        self.force_chk = QCheckBox("Force (Retry)")
+        self.force_chk.setToolTip(
+            "Keep retrying failed downloads every 3 seconds until they succeed (works with Parallel)"
+        )
 
         for chk in (
             self.audio_chk,
@@ -642,6 +647,7 @@ class GetTubeWindow(QMainWindow):
             self.cover_chk,
             self.archive_chk,
             self.subfolder_chk,
+            self.force_chk,
         ):
             chk_layout.addWidget(chk)
         chk_layout.addStretch(1)
@@ -1468,6 +1474,7 @@ class GetTubeWindow(QMainWindow):
             "no_cover": not self.cover_chk.isChecked(),
             "no_archive": not self.archive_chk.isChecked(),
             "no_subfolder": not self.subfolder_chk.isChecked(),
+            "force": self.force_chk.isChecked(),
             "length": 80,
             "channel_name": self.channel_badge.text().replace("Channel:", "").strip() or "Channel",
             "selected_groups": self._selected_channel_groups() if self.mode_cb.currentText() == "channel" else [],
@@ -1512,8 +1519,8 @@ class GetTubeWindow(QMainWindow):
         else:
             opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
 
-        # Note: download_archive is intentionally NOT passed to yt-dlp here.
-        # IDs are saved manually via save_to_archive() ONLY after verified completion (fbytes > 0).
+        # download_archive is intentionally omitted here; IDs are written manually
+        # via save_to_archive() ONLY after verified completion (fbytes > 0).
 
         if cfg["audio"]:
             opts["postprocessors"].append(
@@ -1588,112 +1595,124 @@ class GetTubeWindow(QMainWindow):
 
             def download_group_item(idx: int, it: Dict[str, Any]) -> bool:
                 nonlocal done_count, g_bytes
-                if self.cancel_event.is_set() or self.pause_event.is_set():
-                    return False
-
                 vkey = it.get("_vkey")
-                safe_t = sanitize(it["title"], max_len=cfg["length"])
-                base_name = f"{idx:03d} - {safe_t}" if cfg["number"] else safe_t
-                has_non_ascii = any(ord(ch) > 127 for ch in str(target_dir / base_name))
-                use_aria2 = (
-                    (not cfg["audio"])
-                    and (not has_non_ascii)
-                    and (shutil.which("aria2c") is not None)
-                    and (cfg["channels"] > 1)
-                )
+                attempt = 0
 
-                opts = self._build_ydl_opts(cfg, base_dest, use_aria2=use_aria2)
-                opts["outtmpl"] = str(target_dir / f"{base_name}.%(ext)s")
-                opts["noplaylist"] = True
+                while not (self.cancel_event.is_set() or self.pause_event.is_set()):
+                    safe_t = sanitize(it["title"], max_len=cfg["length"])
+                    base_name = f"{idx:03d} - {safe_t}" if cfg["number"] else safe_t
+                    has_non_ascii = any(ord(ch) > 127 for ch in str(target_dir / base_name))
+                    use_aria2 = (
+                        (not cfg["audio"])
+                        and (not has_non_ascii)
+                        and (shutil.which("aria2c") is not None)
+                        and (cfg["channels"] > 1)
+                    )
 
-                start_t = time.monotonic()
-                est_total = int(it.get("est_bytes") or 0)
-                stop_mon = threading.Event()
+                    opts = self._build_ydl_opts(cfg, base_dest, use_aria2=use_aria2)
+                    opts["outtmpl"] = str(target_dir / f"{base_name}.%(ext)s")
+                    opts["noplaylist"] = True
 
-                if vkey:
-                    self.signals.row_update.emit(vkey, "", "", 0, "0.0 B/s", "Downloading", "active")
+                    start_t = time.monotonic()
+                    est_total = int(it.get("est_bytes") or 0)
+                    stop_mon = threading.Event()
 
-                def watcher() -> None:
-                    while not stop_mon.wait(0.5):
-                        if self.cancel_event.is_set() or self.pause_event.is_set():
-                            continue
-                        cur = disk_bytes(target_dir, base_name)
-                        if cur > 0:
+                    if vkey:
+                        status_txt = "Downloading" if attempt == 0 else f"Retry #{attempt}..."
+                        self.signals.row_update.emit(vkey, "", "", 0, "0.0 B/s", status_txt, "active")
+
+                    def watcher() -> None:
+                        while not stop_mon.wait(0.5):
+                            if self.cancel_event.is_set() or self.pause_event.is_set():
+                                continue
+                            cur = disk_bytes(target_dir, base_name)
+                            if cur > 0:
+                                elapsed = max(time.monotonic() - start_t, 0.1)
+                                spd_v = fmt_speed(cur / elapsed)
+                                if est_total > 0 and vkey:
+                                    pct_v = int(max(0.0, min(99.0, (cur / est_total) * 100.0)))
+                                    self.signals.row_update.emit(vkey, "", "", pct_v, spd_v, "Downloading", "active")
+                                self.signals.row_update.emit(tag, "", "", -1, spd_v, f"{done_count}/{total}", "active")
+
+                    def hook(d: Dict[str, Any]) -> None:
+                        if self.cancel_event.is_set():
+                            raise DownloadCancelled()
+                        if self.pause_event.is_set():
+                            raise DownloadPaused()
+                        if d.get("status") == "downloading":
+                            tot = d.get("total_bytes") or d.get("total_bytes_estimate") or est_total
+                            dl = d.get("downloaded_bytes") or 0
                             elapsed = max(time.monotonic() - start_t, 0.1)
-                            spd_v = fmt_speed(cur / elapsed)
-                            if est_total > 0 and vkey:
-                                pct_v = int(max(0.0, min(99.0, (cur / est_total) * 100.0)))
+                            spd_v = fmt_speed(dl / elapsed if dl > 0 else 0)
+                            if tot > 0 and vkey:
+                                pct_v = int(max(0.0, min(99.0, (dl / tot) * 100.0)))
                                 self.signals.row_update.emit(vkey, "", "", pct_v, spd_v, "Downloading", "active")
                             self.signals.row_update.emit(tag, "", "", -1, spd_v, f"{done_count}/{total}", "active")
 
-                def hook(d: Dict[str, Any]) -> None:
-                    if self.cancel_event.is_set():
-                        raise DownloadCancelled()
-                    if self.pause_event.is_set():
-                        raise DownloadPaused()
-                    if d.get("status") == "downloading":
-                        tot = d.get("total_bytes") or d.get("total_bytes_estimate") or est_total
-                        dl = d.get("downloaded_bytes") or 0
-                        elapsed = max(time.monotonic() - start_t, 0.1)
-                        spd_v = fmt_speed(dl / elapsed if dl > 0 else 0)
-                        if tot > 0 and vkey:
-                            pct_v = int(max(0.0, min(99.0, (dl / tot) * 100.0)))
-                            self.signals.row_update.emit(vkey, "", "", pct_v, spd_v, "Downloading", "active")
-                        self.signals.row_update.emit(tag, "", "", -1, spd_v, f"{done_count}/{total}", "active")
-
-                opts["progress_hooks"] = [hook]
-                mon_thread = threading.Thread(target=watcher, daemon=True) if use_aria2 else None
-                if mon_thread:
-                    mon_thread.start()
-
-                try:
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(it["url"], download=True)
-                        if cfg["description"] and isinstance(info, dict):
-                            desc = (info.get("description") or "").strip() or "(No description available)"
-                            desc_dir = target_dir / "Descriptions"
-                            desc_dir.mkdir(parents=True, exist_ok=True)
-                            (desc_dir / f"{base_name}.txt").write_text(desc, encoding="utf-8")
-
-                    stop_mon.set()
+                    opts["progress_hooks"] = [hook]
+                    mon_thread = threading.Thread(target=watcher, daemon=True) if use_aria2 else None
                     if mon_thread:
-                        mon_thread.join(timeout=1.0)
+                        mon_thread.start()
 
-                    fbytes = disk_bytes(target_dir, base_name)
-                    if not cfg["no_archive"] and fbytes > 0 and it.get("id"):
-                        with self._archive_lock:
-                            save_to_archive(archive_file, it["id"])
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            info = ydl.extract_info(it["url"], download=True)
+                            if cfg["description"] and isinstance(info, dict):
+                                desc = (info.get("description") or "").strip() or "(No description available)"
+                                desc_dir = target_dir / "Descriptions"
+                                desc_dir.mkdir(parents=True, exist_ok=True)
+                                (desc_dir / f"{base_name}.txt").write_text(desc, encoding="utf-8")
 
-                    if vkey:
-                        self.signals.row_update.emit(vkey, "", fmt_bytes(fbytes), 100, "-", "Done", "done")
-                    with g_lock:
-                        done_count += 1
-                        g_bytes += fbytes
-                        pct = int((done_count / total) * 100)
-                        elapsed = max(time.monotonic() - g_start, 0.1)
-                        spd = fmt_speed(g_bytes / elapsed if g_bytes > 0 else 0)
-                        self.signals.row_update.emit(tag, "", "", pct, spd, f"{done_count}/{total}", "active")
-                        self.signals.status.emit(f"Downloading {g_title} ({done_count}/{total})...")
-                    prefix = "Short" if kind == "shorts" else "Video"
-                    self.signals.log.emit(f"[{prefix}] ✔ {g_title} → {it['title']} ({fmt_bytes(fbytes)})")
-                    return True
-                except DownloadPaused:
-                    stop_mon.set()
-                    if vkey:
-                        self.signals.row_update.emit(vkey, "", "", -1, "-", "Paused", "paused")
-                    return False
-                except DownloadCancelled:
-                    stop_mon.set()
-                    if vkey:
-                        self.signals.row_update.emit(vkey, "", "", -1, "-", "Cancelled", "fail")
-                    return False
-                except Exception as exc:
-                    stop_mon.set()
-                    if vkey:
-                        self.signals.row_update.emit(vkey, "", "", -1, "-", "Failed", "fail")
-                    prefix = "Short" if kind == "shorts" else "Video"
-                    self.signals.log.emit(f"[{prefix}] ✘ {g_title} → {it['title']}: {exc}")
-                    return False
+                        stop_mon.set()
+                        if mon_thread:
+                            mon_thread.join(timeout=1.0)
+
+                        fbytes = disk_bytes(target_dir, base_name)
+                        if not cfg["no_archive"] and fbytes > 0 and it.get("id"):
+                            with self._archive_lock:
+                                save_to_archive(archive_file, it["id"])
+
+                        if vkey:
+                            self.signals.row_update.emit(vkey, "", fmt_bytes(fbytes), 100, "-", "Done", "done")
+                        with g_lock:
+                            done_count += 1
+                            g_bytes += fbytes
+                            pct = int((done_count / total) * 100)
+                            elapsed = max(time.monotonic() - g_start, 0.1)
+                            spd = fmt_speed(g_bytes / elapsed if g_bytes > 0 else 0)
+                            self.signals.row_update.emit(tag, "", "", pct, spd, f"{done_count}/{total}", "active")
+                            self.signals.status.emit(f"Downloading {g_title} ({done_count}/{total})...")
+                        prefix = "Short" if kind == "shorts" else "Video"
+                        self.signals.log.emit(f"[{prefix}] ✔ {g_title} → {it['title']} ({fmt_bytes(fbytes)})")
+                        return True
+                    except DownloadPaused:
+                        stop_mon.set()
+                        if vkey:
+                            self.signals.row_update.emit(vkey, "", "", -1, "-", "Paused", "paused")
+                        return False
+                    except DownloadCancelled:
+                        stop_mon.set()
+                        if vkey:
+                            self.signals.row_update.emit(vkey, "", "", -1, "-", "Cancelled", "fail")
+                        return False
+                    except Exception as exc:
+                        stop_mon.set()
+                        if mon_thread:
+                            mon_thread.join(timeout=1.0)
+                        if not cfg.get("force"):
+                            if vkey:
+                                self.signals.row_update.emit(vkey, "", "", -1, "-", "Failed", "fail")
+                            prefix = "Short" if kind == "shorts" else "Video"
+                            self.signals.log.emit(f"[{prefix}] ✘ {g_title} → {it['title']}: {exc}")
+                            return False
+                        attempt += 1
+                        if vkey:
+                            self.signals.row_update.emit(vkey, "", "", -1, "-", f"Retry #{attempt}...", "paused")
+                        self.signals.log.emit(f"[Force] Retry #{attempt} in 3s → {it['title']} ({exc})")
+                        if self.cancel_event.wait(3.0) or self.pause_event.is_set():
+                            return False
+
+                return False
 
             jobs = cfg["jobs"] if total > 1 else 1
             if jobs > 1:
@@ -1964,10 +1983,25 @@ class GetTubeWindow(QMainWindow):
             self.signals.log.emit(f"Found {len(entries)} item(s) — saving to {target_dir}")
             self.signals.status.emit(f"Downloading ({len(entries)} item(s))...")
 
+            def download_with_force(e: Dict[str, Any]) -> bool:
+                attempt = 0
+                while not (self.cancel_event.is_set() or self.pause_event.is_set()):
+                    if self._download_one(e, cfg, base_dest, target_dir, is_batch):
+                        return True
+                    if not cfg.get("force") or self.cancel_event.is_set() or self.pause_event.is_set():
+                        return False
+                    attempt += 1
+                    tag = f"#{e['index']:02d}"
+                    self.signals.row_update.emit(tag, "", "", -1, "-", f"Retry #{attempt}...", "paused")
+                    self.signals.log.emit(f"[Force] Retry #{attempt} in 3s → {e['title']}")
+                    if self.cancel_event.wait(3.0) or self.pause_event.is_set():
+                        return False
+                return False
+
             jobs = cfg["jobs"] if (is_batch and len(entries) > 1) else 1
             if jobs > 1:
                 with ThreadPoolExecutor(max_workers=jobs) as ex:
-                    futs = [ex.submit(self._download_one, e, cfg, base_dest, target_dir, is_batch) for e in entries]
+                    futs = [ex.submit(download_with_force, e) for e in entries]
                     for fut in as_completed(futs):
                         if not fut.result():
                             failures += 1
@@ -1975,7 +2009,7 @@ class GetTubeWindow(QMainWindow):
                 for e in entries:
                     if self.cancel_event.is_set() or self.pause_event.is_set():
                         break
-                    if not self._download_one(e, cfg, base_dest, target_dir, is_batch):
+                    if not download_with_force(e):
                         failures += 1
 
             if not self.pause_event.is_set() and not self.cancel_event.is_set():
