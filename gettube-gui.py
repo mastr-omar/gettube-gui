@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-gettube-gui.py (v2.5.2) - Standalone PyQt6 desktop downloader for YouTube,
+gettube-gui.py (v2.5.4) - Standalone PyQt6 desktop downloader for YouTube,
 YouTube Music, and hierarchical Channel Backups powered by yt-dlp + optional aria2c.
-Features expandable QTreeWidget playlists, lazy/progressive video loading,
-tri-state per-video checkboxes, live total selected size estimate, Preview button,
-auto-https URL normalization, local size recalculation, long-form-first priority,
-Pause/Resume, collapsible Events drawer, and --install dependency checks.
+Features expandable QTreeWidget playlists for both Channel and Playlist modes,
+lazy/progressive video loading, clickable '✓ Title / Playlist' header for Select All/None,
+tri-state per-video checkboxes, live total selected size, Preview button,
+auto-https URL normalization, collapsible Download Settings (▲/▼),
+live progress/speed updates, Unicode/Arabic-safe MP3 handling, post-verification
+archive saving, Pause/Resume, collapsible Events drawer, and --install checks.
 """
 
-__version__ = "2.5.2"
+__version__ = "2.5.4"
 
 import os
 import re
@@ -197,7 +199,8 @@ def normalize_url(raw: str) -> str:
 def sanitize(name: str, max_len: int = 80, fallback: str = "Untitled") -> str:
     if not name:
         return fallback
-    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name)
+    cleaned = re.sub(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069]', "", name)
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".")
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip().strip(".")
@@ -299,7 +302,6 @@ def build_format(quality: str, audio_only: bool) -> str:
 
 
 def estimate_bytes_by_quality(duration_sec: float, quality: str, audio_only: bool) -> int:
-    """Fast heuristic size estimate in bytes when exact filesize metadata is missing."""
     if not duration_sec or duration_sec <= 0:
         return 0
     if audio_only:
@@ -367,6 +369,17 @@ def load_archive(archive_file: Path) -> set:
         except OSError:
             pass
     return ids
+
+
+def save_to_archive(archive_file: Path, vid_id: str) -> None:
+    """Append a video ID to the archive ONLY after verified completion."""
+    if not vid_id or vid_id == "N/A":
+        return
+    try:
+        with archive_file.open("a", encoding="utf-8") as f:
+            f.write(f"youtube {vid_id}\n")
+    except OSError:
+        pass
 
 
 def make_app_icon() -> QIcon:
@@ -463,17 +476,17 @@ class GetTubeWindow(QMainWindow):
         self.worker_thread: Optional[threading.Thread] = None
         self.active_cfg: Optional[Dict[str, Any]] = None
 
-        # Tree item tracking
         self.item_map: Dict[str, QTreeWidgetItem] = {}       # key -> QTreeWidgetItem
         self.preview_groups: Dict[str, Dict[str, Any]] = {}  # group_tag -> shell/data
         self.video_meta: Dict[str, Dict[str, Any]] = {}      # video_key -> item metadata
         self._syncing = False
+        self._all_selected = True
         self._last_preview_key = ""
         self._preview_gen = 0
         self._lazy_priority_queue: List[str] = []
         self._lazy_lock = threading.Lock()
+        self._archive_lock = threading.Lock()
 
-        # Debounce timer for automatic URL preview
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(650)
@@ -489,7 +502,7 @@ class GetTubeWindow(QMainWindow):
         main_layout.setContentsMargins(12, 12, 12, 12)
         main_layout.setSpacing(10)
 
-        # URL Group with Paste + Preview buttons and subtle channel-name badge
+        # URL Group with Paste + Preview buttons
         url_group = QGroupBox("Target URL (Video, Playlist, YouTube Music, or Channel)")
         url_outer = QVBoxLayout(url_group)
         url_outer.setSpacing(4)
@@ -518,14 +531,12 @@ class GetTubeWindow(QMainWindow):
 
         main_layout.addWidget(url_group)
 
-        # Settings Group
-                # Settings Group (with elegant collapse toggle ▲ / ▼)
+        # Settings Group (with elegant collapse toggle ▲ / ▼)
         opt_group = QGroupBox("Download Settings")
         opt_outer = QVBoxLayout(opt_group)
         opt_outer.setContentsMargins(10, 8, 10, 8)
         opt_outer.setSpacing(8)
 
-        # Row 0 (Always visible): Mode, Channel Type, Quality, and collapse arrow
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
 
@@ -551,7 +562,7 @@ class GetTubeWindow(QMainWindow):
 
         self.settings_toggle_btn = QPushButton("▲")
         self.settings_toggle_btn.setCheckable(True)
-        self.settings_toggle_btn.setChecked(False)  # Expanded by default
+        self.settings_toggle_btn.setChecked(False)
         self.settings_toggle_btn.setFixedSize(28, 28)
         self.settings_toggle_btn.setFlat(True)
         self.settings_toggle_btn.setToolTip("Minimize settings")
@@ -565,14 +576,12 @@ class GetTubeWindow(QMainWindow):
 
         opt_outer.addLayout(top_row)
 
-        # Collapsible extra settings container (visible by default)
         self.extra_opts_widget = QWidget()
         grid = QGridLayout(self.extra_opts_widget)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(8)
 
-        # Row 1: Save To
         grid.addWidget(QLabel("Save To:"), 0, 0)
         self.dest_edit = DropPathEdit(str(Path.home() / "Videos"))
         self.dest_edit.setPlaceholderText("Choose or drag a folder here...")
@@ -586,7 +595,6 @@ class GetTubeWindow(QMainWindow):
         open_btn.clicked.connect(self._open_dest_folder)
         grid.addWidget(open_btn, 0, 5)
 
-        # Row 2: Parallel, Connections, Items
         grid.addWidget(QLabel("Parallel:"), 1, 0)
         self.jobs_spin = QSpinBox()
         self.jobs_spin.setRange(1, 10)
@@ -605,7 +613,6 @@ class GetTubeWindow(QMainWindow):
         self.items_edit.textEdited.connect(self._on_items_text_edited)
         grid.addWidget(self.items_edit, 1, 5)
 
-        # Row 3: Cookies
         grid.addWidget(QLabel("Cookies:"), 2, 0)
         self.cookies_cb = QComboBox()
         self.cookies_cb.addItems(["None", "firefox", "chrome", "brave", "edge", "chromium"])
@@ -615,7 +622,6 @@ class GetTubeWindow(QMainWindow):
         hint_lbl.setStyleSheet("color: gray;")
         grid.addWidget(hint_lbl, 2, 2, 1, 4)
 
-        # Row 4: Clean Checkboxes
         chk_layout = QHBoxLayout()
         self.audio_chk = QCheckBox("Audio Only (MP3)")
         self.audio_chk.toggled.connect(lambda _: self._schedule_preview())
@@ -687,9 +693,10 @@ class GetTubeWindow(QMainWindow):
         btn_layout.addWidget(self.log_toggle_btn)
         main_layout.addLayout(btn_layout)
 
-        # Expandable Downloads Tree with live total selected size in the title
+        # Expandable Downloads Tree (clickable '✓ Title / Playlist' header acts as Select All/None)
         self.tree_group = QGroupBox("Downloads — Selected Est. Size: —")
         tree_layout = QVBoxLayout(self.tree_group)
+
         self.tree = QTreeWidget()
         self.tree.setColumnCount(5)
         self.tree.setHeaderLabels(["✓  Title / Playlist", "Est. Size", "Progress", "Avg Speed", "Status"])
@@ -699,6 +706,8 @@ class GetTubeWindow(QMainWindow):
         self.tree.itemExpanded.connect(self._on_tree_item_expanded)
 
         header = self.tree.header()
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._on_header_clicked)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.tree.setColumnWidth(1, 95)
@@ -712,7 +721,7 @@ class GetTubeWindow(QMainWindow):
         tree_layout.addWidget(self.tree)
         main_layout.addWidget(self.tree_group, 1)
 
-        # Collapsible Events / Log Drawer (hidden by default)
+        # Collapsible Events / Log Drawer
         self.log_group = QGroupBox("Events")
         log_layout = QVBoxLayout(self.log_group)
         self.log_edit = QPlainTextEdit()
@@ -731,6 +740,45 @@ class GetTubeWindow(QMainWindow):
         self.settings_toggle_btn.setText("▼" if minimized else "▲")
         self.settings_toggle_btn.setToolTip("Expand settings" if minimized else "Minimize settings")
 
+    def _on_header_clicked(self, logical_index: int) -> None:
+        if logical_index != 0 or self.tree.topLevelItemCount() == 0:
+            return
+        self._all_selected = not self._all_selected
+        self._toggle_select_all(self._all_selected)
+        symbol = "✓" if self._all_selected else "☐"
+        self.tree.headerItem().setText(0, f"{symbol}  Title / Playlist")
+
+    def _toggle_select_all(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._syncing = True
+        try:
+            for i in range(self.tree.topLevelItemCount()):
+                top = self.tree.topLevelItem(i)
+                if top.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                    top.setCheckState(0, state)
+                for c in range(top.childCount()):
+                    child = top.child(c)
+                    if child.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                        child.setCheckState(0, state)
+        finally:
+            self._syncing = False
+        self._update_total_selected_size()
+        if self.mode_cb.currentText() != "channel" and self.tree.topLevelItemCount() > 0:
+            self._sync_items_box_from_tree()
+
+    def _sync_items_box_from_tree(self) -> None:
+        checked_indices = []
+        for key, node in self.item_map.items():
+            if key.startswith("#") and node.checkState(0) == Qt.CheckState.Checked:
+                raw = key.lstrip("#").strip()
+                if raw.isdigit():
+                    checked_indices.append(int(raw))
+        self._syncing = True
+        try:
+            self.items_edit.setText(format_index_ranges(checked_indices))
+        finally:
+            self._syncing = False
+
     def _on_mode_change(self, mode: str) -> None:
         self.type_cb.setEnabled(mode == "channel")
         self._schedule_preview()
@@ -741,7 +789,6 @@ class GetTubeWindow(QMainWindow):
             self.url_edit.setText(normalize_url(cb.text()))
 
     def _force_preview(self) -> None:
-        """Manually refresh preview based on current URL and options."""
         url = normalize_url(self.url_edit.text())
         if not url:
             QMessageBox.warning(self, "Missing URL", "Please enter a YouTube, YouTube Music, or Channel URL.")
@@ -778,7 +825,6 @@ class GetTubeWindow(QMainWindow):
             self.preview_timer.start()
 
     def _update_total_selected_size(self) -> None:
-        """Sum estimated bytes of all currently checked items and display in the group title."""
         total_bytes = 0
         selected_count = 0
 
@@ -800,11 +846,10 @@ class GetTubeWindow(QMainWindow):
                         total_bytes += int(self.video_meta[vkey].get("est_bytes") or 0)
                         selected_count += 1
         else:
-            for i in range(self.tree.topLevelItemCount()):
-                top = self.tree.topLevelItem(i)
-                key = top.data(0, Qt.ItemDataRole.UserRole)
-                if key in self.video_meta and top.checkState(0) == Qt.CheckState.Checked:
-                    total_bytes += int(self.video_meta[key].get("est_bytes") or 0)
+            for key, meta in self.video_meta.items():
+                item = self.item_map.get(key)
+                if item and item.checkState(0) == Qt.CheckState.Checked:
+                    total_bytes += int(meta.get("est_bytes") or 0)
                     selected_count += 1
 
         if selected_count > 0 and total_bytes > 0:
@@ -817,7 +862,6 @@ class GetTubeWindow(QMainWindow):
             self.tree_group.setTitle("Downloads — Selected Est. Size: —")
 
     def _recalc_preview_sizes(self) -> None:
-        """Recalculate Est. Size locally for both playlists and child videos without network calls."""
         quality = self.quality_cb.currentText().strip() or "best"
         audio = self.audio_chk.isChecked()
         self._syncing = True
@@ -837,13 +881,17 @@ class GetTubeWindow(QMainWindow):
                 if tag in self.item_map:
                     self.item_map[tag].setText(1, f"~{fmt_bytes(total_est)}" if total_est > 0 else "—")
 
+            pl_total = 0
             for vkey, meta in self.video_meta.items():
                 if ":" in vkey:
                     continue
                 est = estimate_bytes_by_quality(meta.get("duration", 0), quality, audio)
                 meta["est_bytes"] = est
+                pl_total += est
                 if vkey in self.item_map:
                     self.item_map[vkey].setText(1, f"~{fmt_bytes(est)}" if est > 0 else "—")
+            if "PL_ROOT" in self.item_map:
+                self.item_map["PL_ROOT"].setText(1, f"~{fmt_bytes(pl_total)}" if pl_total > 0 else "—")
         finally:
             self._syncing = False
         self._update_total_selected_size()
@@ -860,7 +908,6 @@ class GetTubeWindow(QMainWindow):
         quality = self.quality_cb.currentText().strip() or "best"
         audio = self.audio_chk.isChecked()
 
-        # Key depends ONLY on URL and channel type — changing quality/audio recalculates locally!
         key = f"{url}|{ch_type}"
         if key == self._last_preview_key:
             self._recalc_preview_sizes()
@@ -902,7 +949,6 @@ class GetTubeWindow(QMainWindow):
                 shells: List[Dict[str, Any]] = []
                 idx_counter = 1
 
-                # Step 1: Fast scan of playlist NAMES only (no deep video fetch yet!)
                 if ch_type in ("videos", "all"):
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         pl_index_info = ydl.extract_info(f"{base}/playlists", download=False)
@@ -935,7 +981,6 @@ class GetTubeWindow(QMainWindow):
                                 "est_bytes": 0,
                             })
 
-                    # Add General Videos shell (loaded after playlists so it can exclude duplicates)
                     tag = f"G{idx_counter:02d}"
                     idx_counter += 1
                     shells.append({
@@ -963,15 +1008,12 @@ class GetTubeWindow(QMainWindow):
                         "est_bytes": 0,
                     })
 
-                # Show all playlist names immediately!
                 self.signals.channel_skeleton.emit(gen, ch_name, shells)
 
-                # Step 2: Lazy-load videos inside each section ONE BY ONE
                 pending = [s for s in shells]
                 playlist_video_ids = set()
 
                 while pending and gen == self._preview_gen:
-                    # Check if user manually expanded a specific playlist to prioritize it
                     next_shell = None
                     with self._lazy_lock:
                         while self._lazy_priority_queue:
@@ -1022,7 +1064,6 @@ class GetTubeWindow(QMainWindow):
                     self.signals.status.emit(f"Channel ready ({len(shells)} section(s))")
                 return
 
-            # Flat Video or Playlist mode
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             if gen != self._preview_gen:
@@ -1096,6 +1137,8 @@ class GetTubeWindow(QMainWindow):
                 self.item_map[tag] = node
         finally:
             self._syncing = False
+        self._all_selected = True
+        self.tree.headerItem().setText(0, "✓  Title / Playlist")
         self._update_total_selected_size()
 
     def _on_group_loaded(self, gen: int, tag: str, items: list) -> None:
@@ -1168,31 +1211,62 @@ class GetTubeWindow(QMainWindow):
 
         self._syncing = True
         try:
-            for e in entries:
-                idx = e["index"]
-                key = f"#{idx:02d}"
-                node = QTreeWidgetItem(self.tree)
-                node.setText(0, f"{idx:02d} - {sanitize(e['title'], max_len=64)}")
-                est = e.get("est_bytes") or 0
-                node.setText(1, f"~{fmt_bytes(est)}" if est > 0 else "—")
-                node.setText(3, "-")
-                node.setText(4, "Ready")
-                node.setData(0, Qt.ItemDataRole.UserRole, key)
-                node.setFlags(node.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                node.setCheckState(0, Qt.CheckState.Checked)
-
-                self.tree.setItemWidget(node, 2, self._make_progress_bar(0))
-                self.item_map[key] = node
-                self.video_meta[key] = e
-
             if kind == "playlist":
+                parent = QTreeWidgetItem(self.tree)
+                parent_key = "PL_ROOT"
+                total_est = sum(int(e.get("est_bytes") or 0) for e in entries)
+                parent.setText(0, f"{name} ({len(entries)})")
+                parent.setText(1, f"~{fmt_bytes(total_est)}" if total_est > 0 else "—")
+                parent.setText(3, "-")
+                parent.setText(4, "Ready")
+                parent.setData(0, Qt.ItemDataRole.UserRole, parent_key)
+                parent.setFlags(parent.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
+                parent.setCheckState(0, Qt.CheckState.Checked)
+                self.tree.setItemWidget(parent, 2, self._make_progress_bar(0))
+                self.item_map[parent_key] = parent
+
+                for e in entries:
+                    idx = e["index"]
+                    key = f"#{idx:02d}"
+                    child = QTreeWidgetItem(parent)
+                    child.setText(0, f"{idx:02d} - {sanitize(e['title'], max_len=64)}")
+                    est = e.get("est_bytes") or 0
+                    child.setText(1, f"~{fmt_bytes(est)}" if est > 0 else "—")
+                    child.setText(3, "-")
+                    child.setText(4, "Ready")
+                    child.setData(0, Qt.ItemDataRole.UserRole, key)
+                    child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    child.setCheckState(0, Qt.CheckState.Checked)
+
+                    self.tree.setItemWidget(child, 2, self._make_progress_bar(0))
+                    self.item_map[key] = child
+                    self.video_meta[key] = e
+
                 self.items_edit.setText(format_index_ranges([e["index"] for e in entries]))
                 self.status_lbl.setText(f"Preview: {len(entries)} video(s)")
             else:
+                for e in entries:
+                    idx = e["index"]
+                    key = f"#{idx:02d}"
+                    node = QTreeWidgetItem(self.tree)
+                    node.setText(0, f"{idx:02d} - {sanitize(e['title'], max_len=64)}")
+                    est = e.get("est_bytes") or 0
+                    node.setText(1, f"~{fmt_bytes(est)}" if est > 0 else "—")
+                    node.setText(3, "-")
+                    node.setText(4, "Ready")
+                    node.setData(0, Qt.ItemDataRole.UserRole, key)
+                    node.setFlags(node.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    node.setCheckState(0, Qt.CheckState.Checked)
+
+                    self.tree.setItemWidget(node, 2, self._make_progress_bar(0))
+                    self.item_map[key] = node
+                    self.video_meta[key] = e
                 self.items_edit.clear()
                 self.status_lbl.setText("Video ready")
         finally:
             self._syncing = False
+        self._all_selected = True
+        self.tree.headerItem().setText(0, "✓  Title / Playlist")
         self._update_total_selected_size()
 
     def _on_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
@@ -1203,34 +1277,20 @@ class GetTubeWindow(QMainWindow):
         self._update_total_selected_size()
         if self.mode_cb.currentText() == "channel":
             return
-        checked_indices = []
-        for i in range(self.tree.topLevelItemCount()):
-            top = self.tree.topLevelItem(i)
-            key = top.data(0, Qt.ItemDataRole.UserRole) or ""
-            if top.checkState(0) == Qt.CheckState.Checked and key.startswith("#"):
-                raw = key.lstrip("#").strip()
-                if raw.isdigit():
-                    checked_indices.append(int(raw))
-        self._syncing = True
-        try:
-            self.items_edit.setText(format_index_ranges(checked_indices))
-        finally:
-            self._syncing = False
+        self._sync_items_box_from_tree()
 
     def _on_items_text_edited(self, text: str) -> None:
-        if self._syncing or self.tree.topLevelItemCount() == 0 or self.mode_cb.currentText() == "channel":
+        if self._syncing or not self.item_map or self.mode_cb.currentText() == "channel":
             return
         selected = parse_index_ranges(text)
         self._syncing = True
         try:
-            for i in range(self.tree.topLevelItemCount()):
-                top = self.tree.topLevelItem(i)
-                key = top.data(0, Qt.ItemDataRole.UserRole) or ""
+            for key, node in self.item_map.items():
                 if key.startswith("#"):
                     raw = key.lstrip("#").strip()
                     if raw.isdigit():
                         idx = int(raw)
-                        top.setCheckState(
+                        node.setCheckState(
                             0,
                             Qt.CheckState.Checked if (not text.strip() or idx in selected) else Qt.CheckState.Unchecked,
                         )
@@ -1261,6 +1321,8 @@ class GetTubeWindow(QMainWindow):
                 self.items_edit.clear()
         finally:
             self._syncing = False
+        self._all_selected = True
+        self.tree.headerItem().setText(0, "✓  Title / Playlist")
         self._update_total_selected_size()
 
     def _append_log(self, msg: str) -> None:
@@ -1434,11 +1496,10 @@ class GetTubeWindow(QMainWindow):
             else:
                 self.status_lbl.setText(f"Done ({failures} failed)")
 
-    def _build_ydl_opts(self, cfg: Dict[str, Any], base_dest: Path) -> Dict[str, Any]:
+    def _build_ydl_opts(self, cfg: Dict[str, Any], base_dest: Path, use_aria2: bool = True) -> Dict[str, Any]:
         opts: Dict[str, Any] = {
             "format": build_format(cfg["quality"], cfg["audio"]),
-            "windowsfilenames": True,
-            "ignoreerrors": True,
+            "ignoreerrors": False,
             "no_mtime": True,
             "continuedl": True,
             "concurrent_fragment_downloads": cfg["channels"],
@@ -1451,8 +1512,8 @@ class GetTubeWindow(QMainWindow):
         else:
             opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
 
-        if not cfg["no_archive"]:
-            opts["download_archive"] = str(base_dest / ".gettube_archive.txt")
+        # Note: download_archive is intentionally NOT passed to yt-dlp here.
+        # IDs are saved manually via save_to_archive() ONLY after verified completion (fbytes > 0).
 
         if cfg["audio"]:
             opts["postprocessors"].append(
@@ -1466,7 +1527,7 @@ class GetTubeWindow(QMainWindow):
             opts["writethumbnail"] = True
             opts["postprocessors"].append({"key": "EmbedThumbnail"})
 
-        if shutil.which("aria2c") and cfg["channels"] > 1:
+        if use_aria2 and not cfg["audio"] and shutil.which("aria2c") and cfg["channels"] > 1:
             opts["external_downloader"] = "aria2c"
             opts["external_downloader_args"] = {
                 "aria2c": [
@@ -1491,7 +1552,8 @@ class GetTubeWindow(QMainWindow):
         ch_folder = sanitize(cfg["channel_name"], max_len=cfg["length"], fallback="Channel")
         ch_root = base_dest if cfg["no_subfolder"] else (base_dest / ch_folder)
         ch_root.mkdir(parents=True, exist_ok=True)
-        archived = set() if cfg["no_archive"] else load_archive(base_dest / ".gettube_archive.txt")
+        archive_file = base_dest / ".gettube_archive.txt"
+        archived = set() if cfg["no_archive"] else load_archive(archive_file)
 
         failures = 0
         for g in groups:
@@ -1532,26 +1594,58 @@ class GetTubeWindow(QMainWindow):
                 vkey = it.get("_vkey")
                 safe_t = sanitize(it["title"], max_len=cfg["length"])
                 base_name = f"{idx:03d} - {safe_t}" if cfg["number"] else safe_t
-                opts = self._build_ydl_opts(cfg, base_dest)
+                has_non_ascii = any(ord(ch) > 127 for ch in str(target_dir / base_name))
+                use_aria2 = (
+                    (not cfg["audio"])
+                    and (not has_non_ascii)
+                    and (shutil.which("aria2c") is not None)
+                    and (cfg["channels"] > 1)
+                )
+
+                opts = self._build_ydl_opts(cfg, base_dest, use_aria2=use_aria2)
                 opts["outtmpl"] = str(target_dir / f"{base_name}.%(ext)s")
                 opts["noplaylist"] = True
 
+                start_t = time.monotonic()
+                est_total = int(it.get("est_bytes") or 0)
+                stop_mon = threading.Event()
+
                 if vkey:
                     self.signals.row_update.emit(vkey, "", "", 0, "0.0 B/s", "Downloading", "active")
+
+                def watcher() -> None:
+                    while not stop_mon.wait(0.5):
+                        if self.cancel_event.is_set() or self.pause_event.is_set():
+                            continue
+                        cur = disk_bytes(target_dir, base_name)
+                        if cur > 0:
+                            elapsed = max(time.monotonic() - start_t, 0.1)
+                            spd_v = fmt_speed(cur / elapsed)
+                            if est_total > 0 and vkey:
+                                pct_v = int(max(0.0, min(99.0, (cur / est_total) * 100.0)))
+                                self.signals.row_update.emit(vkey, "", "", pct_v, spd_v, "Downloading", "active")
+                            self.signals.row_update.emit(tag, "", "", -1, spd_v, f"{done_count}/{total}", "active")
 
                 def hook(d: Dict[str, Any]) -> None:
                     if self.cancel_event.is_set():
                         raise DownloadCancelled()
                     if self.pause_event.is_set():
                         raise DownloadPaused()
-                    if vkey and d.get("status") == "downloading":
-                        tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                    if d.get("status") == "downloading":
+                        tot = d.get("total_bytes") or d.get("total_bytes_estimate") or est_total
                         dl = d.get("downloaded_bytes") or 0
-                        if tot > 0:
+                        elapsed = max(time.monotonic() - start_t, 0.1)
+                        spd_v = fmt_speed(dl / elapsed if dl > 0 else 0)
+                        if tot > 0 and vkey:
                             pct_v = int(max(0.0, min(99.0, (dl / tot) * 100.0)))
-                            self.signals.row_update.emit(vkey, "", "", pct_v, "", "Downloading", "active")
+                            self.signals.row_update.emit(vkey, "", "", pct_v, spd_v, "Downloading", "active")
+                        self.signals.row_update.emit(tag, "", "", -1, spd_v, f"{done_count}/{total}", "active")
 
                 opts["progress_hooks"] = [hook]
+                mon_thread = threading.Thread(target=watcher, daemon=True) if use_aria2 else None
+                if mon_thread:
+                    mon_thread.start()
+
                 try:
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(it["url"], download=True)
@@ -1561,7 +1655,15 @@ class GetTubeWindow(QMainWindow):
                             desc_dir.mkdir(parents=True, exist_ok=True)
                             (desc_dir / f"{base_name}.txt").write_text(desc, encoding="utf-8")
 
+                    stop_mon.set()
+                    if mon_thread:
+                        mon_thread.join(timeout=1.0)
+
                     fbytes = disk_bytes(target_dir, base_name)
+                    if not cfg["no_archive"] and fbytes > 0 and it.get("id"):
+                        with self._archive_lock:
+                            save_to_archive(archive_file, it["id"])
+
                     if vkey:
                         self.signals.row_update.emit(vkey, "", fmt_bytes(fbytes), 100, "-", "Done", "done")
                     with g_lock:
@@ -1576,14 +1678,17 @@ class GetTubeWindow(QMainWindow):
                     self.signals.log.emit(f"[{prefix}] ✔ {g_title} → {it['title']} ({fmt_bytes(fbytes)})")
                     return True
                 except DownloadPaused:
+                    stop_mon.set()
                     if vkey:
                         self.signals.row_update.emit(vkey, "", "", -1, "-", "Paused", "paused")
                     return False
                 except DownloadCancelled:
+                    stop_mon.set()
                     if vkey:
                         self.signals.row_update.emit(vkey, "", "", -1, "-", "Cancelled", "fail")
                     return False
                 except Exception as exc:
+                    stop_mon.set()
                     if vkey:
                         self.signals.row_update.emit(vkey, "", "", -1, "-", "Failed", "fail")
                     prefix = "Short" if kind == "shorts" else "Video"
@@ -1690,19 +1795,26 @@ class GetTubeWindow(QMainWindow):
 
         safe_title = sanitize(raw_title, max_len=cfg["length"])
         base_name = f"{idx:02d} - {safe_title}" if cfg["number"] else safe_title
+        has_non_ascii = any(ord(ch) > 127 for ch in str(target_dir / base_name))
+        use_aria2 = (
+            (not cfg["audio"])
+            and (not has_non_ascii)
+            and (shutil.which("aria2c") is not None)
+            and (cfg["channels"] > 1)
+        )
 
-        opts = self._build_ydl_opts(cfg, base_dest)
+        opts = self._build_ydl_opts(cfg, base_dest, use_aria2=use_aria2)
         opts["outtmpl"] = str(target_dir / f"{base_name}.%(ext)s")
         opts["noplaylist"] = True
 
         self.signals.row_update.emit(tag, f"{idx:02d} - {short}", "", 0, "0.0 B/s", "Downloading", "active")
 
-        use_aria2 = shutil.which("aria2c") is not None and cfg["channels"] > 1
         start_t = time.monotonic()
         est_total = 0
         stop_mon = threading.Event()
         done_flag = False
         lock = threading.Lock()
+        archive_file = base_dest / ".gettube_archive.txt"
 
         def aria2_watcher() -> None:
             while not stop_mon.wait(0.5):
@@ -1778,11 +1890,15 @@ class GetTubeWindow(QMainWindow):
             if mon_thread:
                 mon_thread.join(timeout=1.0)
 
+            fbytes = disk_bytes(target_dir, base_name)
+            if not cfg["no_archive"] and fbytes > 0 and entry.get("id"):
+                with self._archive_lock:
+                    save_to_archive(archive_file, entry["id"])
+
             with lock:
                 if not done_flag:
                     done_flag = True
                     elapsed = max(time.monotonic() - start_t, 0.01)
-                    fbytes = disk_bytes(target_dir, base_name)
                     self.signals.row_update.emit(
                         tag,
                         "",
@@ -1829,6 +1945,14 @@ class GetTubeWindow(QMainWindow):
                 return
 
             base_dest: Path = cfg["dest"]
+            archive_file = base_dest / ".gettube_archive.txt"
+            archived = set() if cfg["no_archive"] else load_archive(archive_file)
+            entries = [e for e in entries if e["id"] not in archived]
+            if not entries:
+                self.signals.log.emit("All selected items are already in archive.")
+                self.signals.status.emit("Up to date")
+                return
+
             is_batch = cfg["mode"] == "playlist"
             if is_batch and not cfg["no_subfolder"]:
                 safe_folder = sanitize(title, max_len=cfg["length"], fallback="Download")
